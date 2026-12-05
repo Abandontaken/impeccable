@@ -1322,14 +1322,10 @@ line = `${prefix} [${f.antipattern}] ${nameSegment} ${desc}${ignoreSegment}`.rep
 Within one emission the first occurrence of a rule gets the description; later lines for the same rule are `compact` (`formatDedupedFindingLine` with a shared `seenRules` set).
 
 `directiveFooter({mode})`:
-- `'short'`: `Triage per the session policy: fix real problems; persist confident false-positive or sanctioned-exception ignores via \`hook-admin.mjs ignore-value\` and disclose them in your reply; unsure, leave it with a reason.`
-- full (default), 5 lines joined by `\n`:
+- `'short'`: `Fix real issues, suppress false positives via \`ignore-value\`, or note why left.`
+- full (default), 1 compact line:
 ```
-Triage each finding, then state in your reply what you fixed, what you suppressed, and what you left standing:
-- Real design problem: fix it. Keep intentional design as designed.
-- Confident false positive or sanctioned exception (an intentional demo or fixture, documentation of bad design, literal or domain-appropriate motion, a choice the user confirmed): persist the narrowest ignore yourself and disclose it. Run `<HOOK_ADMIN_COMMAND> ignore-value <rule> "<value>" --reason "<who decided: evidence>"` with the pair shown on the finding line, or value "*" plus `--file <path>` when the line shows none. Write "user confirmed" in a reason only when the user did.
-- Unsure: leave it as is and give the reason in one line. Ask the user only when you genuinely cannot decide.
-Self-serve ends at ignore-value: `ignore-file` and `ignore-rule` need the user's explicit approval, and never add an ignore to push a blocked write through. Full suppression ladder: <IMPECCABLE_COMMAND> hooks.
+Fix real issues. For false positives or intentional exceptions, run `<HOOK_ADMIN_COMMAND> ignore-value <rule> "<value>" --reason "<why>"` (use `"*"` with `--file <path>` if no value shown); ask before `ignore-file`/`ignore-rule`. Unsure: leave as is and note why.
 ```
 where `HOOK_ADMIN_COMMAND = 'node ' + quoteCommandArg(path.join(__dirname, 'hook-admin.mjs'))` (absolute path of the installed hook-admin.mjs, single-quoted on POSIX if it contains spaces etc.).
 
@@ -1489,18 +1485,16 @@ A Stop event names no file, so the walk up from the session cwd cannot see a pro
 - **When it is written**: after the per-edit pass persists a project's cache, for an event with a `session_id`, on harnesses that run a Stop pass (not Cursor or GitHub Copilot). The cache persists only after a file passed the sensitive, generated, extension, ignore, missing and outside-project checks; native-platform projects and duplicate events return before it. A root already recorded for the session costs one `lstat`. One file per (session, root) means parallel first edits never rewrite a shared list: the record is `create_new`, and losing that race is success.
 - **Safety**: the index root and each session dir must be a real directory (never a symlink) that, on Unix, the current user owns with no group or other write bit; they are created 0700 one level at a time, and records 0600. Any failure, or an unsafe directory, records nothing and is never an error.
 - **Expiry**: when a session creates its dir, the pass removes session dirs whose mtime is older than 30 days. It looks at no more than 256 entries and removes no more than 16 dirs; it removes only `<64 hex>` dirs, and in them only `<64 hex>` regular files, then the dir if that left it empty. Symlinks are never followed.
-- **Shell writes (D6)**: the per-edit pass sees only the harness's edit tools (Codex `apply_patch`, Claude Edit/Write), so a file written by a shell command never enters the cache. Stop also adds UI files modified since the session started (`crates/hook/src/stop_discovery.rs`). The start comes from the event, never a guess: the timestamp of a UUIDv7 `session_id` (Codex thread ids), else the birth time of `transcript_path`; neither → no discovery, cache only. Per root, and only when the root is a project (`.git`, `package.json` or `.impeccable`, the rule the per-edit pass keys its cache by). With discovery on, a first root that is not a project but sits inside one below the home dir (a session started in `src/`) is replaced by that project, as the per-edit pass keys it, so no cache lands in the subfolder and the walk keeps the project's skips; a session cwd above several projects stays as it is and is not walked, so it never scans them under its own settings: a bounded walk (depth 8, 5,000 entries, 40 files kept, newest first) that skips symlinks, non-regular files, hidden directories and `node_modules`, `dist`, `build`, `out`, `coverage`, `generated`, `target`, `vendor`, `__pycache__`, keeps ALLOWED or configured extensions at or under `limits.maxFileBytes` with an mtime at or after the start (2 s slack). The start is the later of the session start and the start of this session's previous Stop pass, kept as the mtime of a `<sha256("stop")>` file in the session's index dir (`~/.impeccable/hook-sessions/<sha256(session id)>/`), written after the roots are scanned and not on the early returns, so a file changed before the previous Stop is not rediscovered (#1670). The file holds the start before that one, and a marker under 5 s old is a sibling copy of the same Stop: that copy reads the held start, so both copies scan one window and the turn-end claim still pairs them. The marker is written to a `<sha256("stop.tmp")>` file beside it and renamed over it, so a sibling never reads it half-written. A pass whose discovered files hit the 20-file budget records no marker, so the next pass keeps the window and reaches the files it left (the scanned ones are cached by then). Recording also refreshes the session dir's mtime, so the 30-day index sweep never drops a session that is still stopping. Discovery never walks the home dir or a filesystem root (compared as real paths). Discovery leaves out a file another session in the root's cache edited while its mtime still equals the `mtimeMs` stamp that edit left and its content still matches the `contentHash` beside it (the mtime is compared first, so most files are never read; an entry with no `contentHash` claims nothing): two chats in one project each report only their own edits, and any later write changes one or the other, so a shell write to a file another session edited earlier is still found, even in the same mtime tick on a filesystem with coarse mtimes (#1786). Discovered files follow the cached ones through the same skips, have their own 20-file budget (so they never push out cached files), carry no baseline (so attribution stays unknown), and are remembered like any scanned file. The audit adds `discovered: <n>` when any were added.
+- **Session-only scope and per-session state (REN-2921)**: Stop scans only files THIS session edited (never filesystem-discovered files from other sessions or shell writes, and never co-scanned companion stylesheets this session did not edit). Per-session state under `~/.impeccable/hook-sessions/<sha256(session id)>/` stores per-root edited files and reported `(file, rule, snippet)` finding hashes (`<sha256("root-state:" + root)>`, locked per root and cleared by `hooks reset`) plus shared once-per-session notice flags (`<sha256("session-flags")>`: `designNoteShown`, `footerShown`, atomically claimed under lock so parallel edits never repeat them) outside the shared project cache so concurrent sessions in a shared checkout cannot evict them. Only findings actually rendered after `maxFindings`/`maxChars` caps are recorded; each finding `(file, rule, snippet)`, the stale-sidecar notice, and the full triage footer are emitted at most once per session, and repeat edits of already-reported files stay silent (`skipped: "already-reported"`). Design-system rules skip non-UI files (tests, scripts, fixtures, native packages, non-UI packages, and plain `.ts`/`.js` files with no rendered markup or CSS-in-JS).
 - **Stop**: lists the session's dir (same safety checks; a missing or unsafe index means no recorded roots) and keeps a record only when its content is the absolute path of an existing directory whose SHA-256 is the record's name, at most 16 roots. These roots follow the walk-up root in the scan list. Each root keeps its own dedupe, so a second Stop with nothing new is silent per root. Files scanned across all roots share the 20-file cap. When findings come from one root, the output is exactly the single-root output. When they come from several, they render as one grouped list, root by root, with paths relative to the session cwd (so each path names its project); the first root with findings leads, and its config sets `maxFindings` and `maxChars` for the whole list, its cache supplies the footer mode and the design-system note, and every root that showed findings records the footer. The audit `cwd` is the first scanned root, and `roots` counts the scanned roots when there are more than one.
 
-#### Stop finding attribution (#522)
+#### Stop finding attribution (#522, REN-2921)
 
-The Rust Stop pass still scans whole touched files; it does not infer causation from changed line ranges. It suppresses confirmed pre-existing text findings and marks remaining findings `[new]` or `[attribution unknown]`. Unknown findings remain visible, with a reminder not to treat them as regressions or broaden the task to chase them. Explicit `detect` scans and per-edit/pre-edit output are unchanged.
+The Rust Stop pass scans only files this session edited, suppressing confirmed pre-existing findings from the verified first-edit baseline (`stopBaseline`). `[attribution unknown]` labels and banners are omitted. Explicit `detect` scans are unchanged.
 
-A baseline currently requires the first observed edit of that file in a named Claude session to carry a complete `Edit`/`Write` result (`tool_response.originalFile`, `filePath`, and the replacement/content fields). Replaying that result must exactly match the current file. `Write` with `type: "create"` and a null original is an empty baseline; a null original on an update is unknown. No Git/HEAD comparison is used, so existing uncommitted work is part of the baseline. Missing, ambiguous, oversized, mismatched, or user-modified results remain unknown; a later edit cannot establish a missing initial baseline.
+A baseline requires the first observed edit of that file in a named Claude session to carry a complete `Edit`/`Write` result (`tool_response.originalFile`, `filePath`, and the replacement/content fields). Replaying that result must exactly match the current file. `Write` with `type: "create"` and a null original is an empty baseline; a null original on an update leaves no baseline. No Git/HEAD comparison is used, so existing uncommitted work is part of the baseline. Missing, ambiguous, oversized, mismatched, or user-modified results leave no baseline; a later edit cannot establish a missing initial baseline.
 
-The baseline compares pure text-detector findings, independent of line numbers, with multiplicity preserved. It stores only hashed finding identities and counts under the existing session cache's `stopBaseline` field, versioned by schema and engine. A finding observed to disappear loses its exemption, so reintroducing it is new. Capture is capped at 512 KiB per file and 256 findings. Cache eviction or incompatible metadata falls back to unknown, never suppression.
-
-DOM scans, design-system findings, co-scanned stylesheets without their own baseline, and providers/events without a verified preimage remain unknown: other files or earlier edits may affect the result. `[new]` means absent from the verified first-observed-edit baseline, not proof of who caused it. Stop audit output records `preExistingFindings` (suppressed), `newFindings`, and `unknownFindings` before notification deduplication. No permanent ignores or new hook permissions are created.
+The baseline compares text-detector findings, independent of line numbers, with multiplicity preserved. It stores only hashed finding identities and counts under the existing session cache's `stopBaseline` field, versioned by schema and engine. A finding observed to disappear loses its exemption. Capture is capped at 512 KiB per file and 256 findings. Stop audit output records `preExistingFindings` (suppressed) and `newFindings` before once-per-session deduplication. No permanent ignores or new hook permissions are created.
 
 #### `hook-before-edit.mjs` -> `impeccable hook-before-edit` (Cursor preToolUse write gate, retired)
 
@@ -2587,20 +2581,21 @@ diagnostics; the POSIX wget fallback retains those diagnostics for every failure
   there, so it never runs an engine older than the one that connected. On Windows the entry
   names the engine itself, from the version cache when it's there. An existing `impeccable`
   entry of connect's own (one of the web servers `https://api.impeccable.style/mcp` or
-  `https://api.staging.impeccable.style/mcp`, or a command whose last argument is `mcp` run
+  `https://api.impeccable-staging.style/mcp`, or a command whose last argument is `mcp` run
   through the launcher, an `impeccable` binary or `impeccable` in its arguments) is replaced; a
   CLI replacement that fails puts the earlier entry back. Any other entry of that name is left
   alone and is an error naming the file. `loop status` reports an entry that isn't exactly the
   local server for today's account as `different`, so Loop shows the agent as not connected,
   and adds `account` and `signedIn` to its object.
-- `impeccable loop connect` gives each detected agent (Claude Code, Codex, Cursor, GitHub Copilot CLI, opencode) the
+- `impeccable loop connect` gives each detected agent (Claude Code, Codex, Cursor, GitHub Copilot CLI, opencode, Antigravity) the
   `impeccable` MCP server, Loop's hooks and, in the Impeccable block of its rule file
   (see **The Impeccable block** below), the loop switch's line: "Ask the person through Loop: loop.post (Impeccable) for decisions, approvals and steps only they can do, not chat or a question tool." An installation an older CLI made, whose engine-managed
   block (`<!-- impeccable:impeccable-loop start -->`) carried that line, loses that
   block through the engine on the next connect, and the line moves into the
   Impeccable block. Disconnect takes the line out with the hooks. For Codex it also sets
   `default_tools_approval_mode = "approve"` on `[mcp_servers.impeccable]`. When the
-  installed Loop's `CFBundleShortVersionString` is 0.1.1 or later it adds a
+  installed Loop's `CFBundleShortVersionString` (read as three numbers, so a station
+  build's `26.MMDD.HHMM` with a leading-zero `HHMM` counts) is 0.1.1 or later it adds a
   synchronous `SessionStart` hook, `loop-hook <agent> context`, which tells a new
   session that Loop will wake it. An older or unreadable bundle gets no such hook.
   From Loop 0.2.3 it also adds a prompt-submit hook, `loop-hook <agent> presence`
@@ -2712,7 +2707,9 @@ diagnostics; the POSIX wget fallback retains those diagnostics for every failure
   have set their own (`meSet: false`; an older service's `me: null`), a block this machine
   already holds is sent as their first set instead of overwritten. `context` starts it at most once
   a minute; `impeccable switches-refresh [--now]` started directly (as Loop does on a change
-  notice) always runs, in a repository or not.
+  notice) always runs, in a repository or not. A rule file whose agent is connected to Loop keeps
+  the Loop line whatever the page holds; `~/.gemini/GEMINI.md`, which Gemini CLI and Antigravity
+  both read, keeps it exactly while Antigravity is connected, since Gemini CLI has no Loop (REN-3045).
   It prints one line: `synced` (files written or a change sent), `unchanged`, or
   `skipped: <why>` (not signed in, Impeccable didn't answer, another refresh is running, a
   rule file can't be read or written, Impeccable didn't take the change), and exits 0. `--help` prints `Usage: impeccable switches-refresh [--now]`;
@@ -2722,6 +2719,20 @@ diagnostics; the POSIX wget fallback retains those diagnostics for every failure
   --catalog` prints the catalog as one JSON object, `{schema: 1, start, end,
   switches: [{id, label, line}]}`, which the repo settings page mirrors. Any other
   argument prints `Usage: impeccable switches [--catalog]` and exits 2.
+- `impeccable harnesses --catalog` (REN-3043, hidden from `--help`) prints one JSON object,
+  `{schema: 1, engine, harnesses: [...]}`, joining the four places the engine declares
+  harnesses under one id each: the skill's providers (`skill: {dir, default}`, `default`
+  when `install` picks that dir with no `--providers`), the design-hook manifest each
+  provider gets (`designHook: {file, plugin}`: the file the project install writes, or
+  Hermes's plugin name), what `loop connect` writes (`ruleFile`, and `loop: {mcp, wakes:
+  {via, since}, questionHook, context, presence, approvesTools}`, `mcp` being `cli` when the
+  harness's own `mcp add` registers the server and `config` when the engine writes its
+  config, `wakes.via` `hooks` or `plugin`, `since` the first Loop whose helper wakes it),
+  and whether presence recognises it running (`seenRunning`). Each harness also carries
+  its `label` and the other names the tables use for it (`aliases`: `claude-code`, `.claude`).
+  A harness reading another's provider dir (Replit on `.agents`) has no design hook of its
+  own. A capability a harness lacks is `null` or `false`, never left out. Any other
+  argument prints `Usage: impeccable harnesses --catalog` and exits 2.
 - **The Impeccable block** (REN-2056). Each switch that is on adds one fixed,
   compiled-in line, in catalog order (`use`, `taste`, `wide`, `browser`, `system`, `critique`, `loop`, `voice`, `a11y`; all nine together are 1,448 bytes, about 362 tokens at four bytes per token), between
   `<!-- impeccable start -->` and `<!-- impeccable end -->` in the rule file the agent
@@ -2781,14 +2792,26 @@ diagnostics; the POSIX wget fallback retains those diagnostics for every failure
   only that macOS is blocking Loop and to run `impeccable loop update`.
   The JSON form is `{loop:{installed, version, blocked}, agents:[{agent, label, detected,
   mcp, hooks, instruction, connected}]}`.
-- `impeccable loop connect --agent claude|codex|cursor|copilot|opencode` connects only that agent. Its text
+- Antigravity (REN-2509) resolves `agy` (override: `IMPECCABLE_ANTIGRAVITY_BIN`), else an app-only
+  install's `Applications/Antigravity.app/Contents/Resources/bin/language_server` under the home folder,
+  then `/`; it uses `~/.gemini`. The engine journals the local server's entry,
+  `mcpServers.impeccable: {command, args, env, disabled: false}`, in `config/mcp_config.json` (removed
+  with the hooks on disconnect, the file too when connect created it). From the first Loop whose helper
+  knows the agent (0.2.3, and every station build `26.MMDD.HHMM`), `config/hooks.json` gets one named hook, `impeccable-loop`, beside any others (the
+  design detector's `impeccable` stays): `SessionStart` `lifecycle` (10 s) and `context` (5 s),
+  `PostToolUse` grouped with matcher `call_mcp_tool|mcp_.*` and `register` (10 s), and `Stop`
+  `lifecycle` (3600 s), each `'<helper>' antigravity <kind>` in the guarded form; no presence hook yet, until Loop's helper handles Antigravity's prompt-submit event for Pair. Older Loops get the
+  server and the line but no hooks (`hooksRequired: false`). The Loop and taste lines go in
+  `~/.gemini/GEMINI.md`. `antigravity-install.json` uses the Global layout: `{enabled, harness:
+  "antigravity", executable}`, the app's `language_server` for an app-only install.
+- `impeccable loop connect --agent claude|codex|cursor|copilot|opencode|antigravity` connects only that agent. Its text
   report keeps the sign-in and follow-up lines. An agent CLI's own output goes
   to stderr, so stdout carries the report or the one JSON object and nothing else.
   `--json` never prompts and prints one object on stdout,
   `{ok, agents:[{agent, label, result: connected|not_found|failed, signIn, then,
   error}]}`, or `{ok:false, error}` when nothing could be tried (no Loop, an
   unknown agent). It exits 0 only when every agent asked for connected.
-- `impeccable loop connect --mcp-only [--agent claude|codex|cursor|copilot|opencode] [--json]` gives each
+- `impeccable loop connect --mcp-only [--agent claude|codex|cursor|copilot|opencode|antigravity] [--json]` gives each
   detected agent (or the one named) the `impeccable` MCP server and nothing else:
   no hooks, no instruction or taste block, no Loop records, and no platform check,
   so it works on any OS without the Loop app. The entry, its account and replacement are
@@ -3100,7 +3123,7 @@ Design health notices are also suppressed for `--json` (including `-json`),
 `--quiet` and `--github`. The saved sync choice is rechecked between requests,
 so `health off` during a foundations upload prevents the health upload.
 
-## `foundations [path] [--json]`
+## `foundations [path] [--json] [--recheck]`
 
 Runs the project-file checks and the detector's full scan of `path` (default:
 the working directory; detect's own output is discarded) and prints the
@@ -3117,6 +3140,8 @@ current-dependencies; scale: infrastructure-as-code), a one-line reason and
 locations, never the value; for `no-giant-files`, up to five files with their
 line counts. A folder with no files prints `Nothing to check yet: ...`.
 `--json` prints `{"items": {id: state}, "next": id | null}` and nothing else.
+The deployed site's answers are kept for a day in `foundations-site.json`
+under the Impeccable home; `--recheck` asks the site again (REN-2729).
 Exit 0; 1 for an unknown option or a missing folder. After printing, a
 signed-in CLI uploads the scan exactly as a full `detect` does (design health
 and foundations sync, same opt-outs, `--json` keeps notices off stderr).
@@ -3202,7 +3227,7 @@ Exact stderr lines:
 - `Not in a repository, so nothing was scanned. Run impeccable detect in one to add it to your account.`
 - `Git didn't answer in time, so nothing was scanned. Run impeccable detect here to add this repository to your account.` when `git rev-parse` gets no answer within 2 seconds.
 - `Scanning this repository for your account (Ctrl-C skips it)...`, after a blank line
-- `Added this repository to your account: {n findings} in {files} files.`, then `Sent its name, finding counts and foundations checks, never your code or file names.`, then `See it in Foundations:` and `{home}/-/foundations` alone on the next line for the production and staging accounts (`https://app.impeccable.style/app`, `https://app.staging.impeccable.style/app`), or `Find it under Foundations in your Impeccable account.` for any other.
+- `Added this repository to your account: {n findings} in {files} files.`, then `Sent its name, finding counts and foundations checks, never your code or file names.`, then `See it in Foundations:` and `{home}/-/foundations` alone on the next line for the production and staging accounts (`https://app.impeccable.style/app`, `https://app.impeccable-staging.style/app`), or `Find it under Foundations in your Impeccable account.` for any other.
 - `Scanned this repository ({n findings}), but couldn't add it to your account just now. Run impeccable detect here to try again.`
 - `Couldn't scan this repository. Run impeccable detect here to add it to your account.`
 
@@ -3623,6 +3648,12 @@ its usage and exits 0; otherwise it serves until stdin closes and exits 0.
   set to `1`, `true`, `yes` or `on` as `impeccable login` reads it, or Linux
   without `DISPLAY`/`WAYLAND_DISPLAY`): no wait, and the tool error result is the one
   line ``Sign in again: run `npx impeccable login` ``.
+- **Underscore names for Antigravity** (REN-2509). Antigravity drops the schema of a tool whose name holds a dot, so
+  a client whose `clientInfo.name` contains `antigravity` (or is `agy`) is listed every dotted tool under its
+  underscore name (`loop_post`, `taste_get`, `artifact_asset`), unless that name is already taken. Every other client,
+  Claude Code and Codex included, keeps the dotted names its Loop line uses. Calls work in either form from any client:
+  a name the session was listed with underscores, and any `loop_*` or `needs_you_*` call, reach the service under the
+  dotted name, so the inbox claim, the delivery receipt and the `from` below apply to both forms.
 - **Each agent its own asker.** Every agent on the machine shares the CLI's
   one sign-in, so a `loop.*` call (or `needs_you.*`, its old name, until REN-2759) whose arguments carry no `from` is sent
   with `from` set to the `clientInfo.name` the agent gave at `initialize`
