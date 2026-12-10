@@ -11,7 +11,7 @@
 //! Disconnect stops Loop waking, then removes journaled resources. Claude and Codex
 //! MCP servers stay; journal-owned entries created here are undone with the wake resources.
 //! The local server works under the CLI's own sign-in, so no agent signs in on its own.
-use impeccable_agents::{installed_specs, recover_spec, run_spec, Hook, McpApproval, Spec};
+use impeccable_agents::{installed_specs, installed_specs_in, recover_spec, run_spec, Hook, McpApproval, Spec};
 use crate::agent_block;
 use crate::codex_trust;
 use impeccable_common::Io;
@@ -217,6 +217,18 @@ exec "$best" "$@"
 const MCP_NAME: &str = "impeccable";
 /// The agents-engine owner id for everything this writes.
 const OWNER: &str = "impeccable-loop";
+
+/// Plain semver of the running CLI release (e.g. `"4.13.7"`), matching `impeccable --version`:
+/// prefers `IMPECCABLE_CLI_VERSION` exported by the npm shim (`cli/bin/cli.js`), then the
+/// installed skill's `SKILL.md` frontmatter version, else `None` on a bare engine binary
+/// invoked outside both (never the engine crate version `0.1.x`).
+pub(crate) fn cli_version(io: &Io) -> Option<String> {
+    if let Some(v) = io.env("IMPECCABLE_CLI_VERSION").map(str::trim).filter(|v| !v.is_empty()) {
+        return Some(v.to_string());
+    }
+    let cwd = io.cwd.to_string_lossy().into_owned();
+    impeccable_context::context_cli::installed_skill_version(&io.env, &cwd)
+}
 const APP: &str = "Applications/Impeccable Loop.app";
 const HELPER: &str = "Contents/MacOS/loop-hook";
 /// Where Loop's helper keeps its state (the old name stays until Loop migrates it).
@@ -259,6 +271,9 @@ fn loop_version(text: &str) -> Option<semver::Version> {
 /// Where an Antigravity installed as an app only keeps the program Loop wakes ended
 /// conversations through, when `agy` isn't on PATH (relative to `/` and to the home folder).
 const ANTIGRAVITY_APP_SERVER: &str = "Applications/Antigravity.app/Contents/Resources/bin/language_server";
+/// Where Grok Build (formerly Cursor) installed as an app only lives (relative to `/` and to the
+/// home folder), when `cursor-agent` isn't on PATH.
+const CURSOR_APP_BUNDLES: &[&str] = &["Applications/Cursor.app", "Applications/Grok Build.app"];
 
 /// The first Loop whose helper reads the person's prompts for Pair (REN-2485): it stamps when the person last
 /// prompted a session, and tells a session the person is pairing with that it may ask in chat. An older helper
@@ -351,7 +366,7 @@ const AGENTS: &[AgentDescription] = &[
         ],
     },
     AgentDescription {
-        harness: "cursor", label: "Cursor", binary: "cursor-agent", bin_env: "IMPECCABLE_CURSOR_BIN",
+        harness: "cursor", label: "Grok Build", binary: "cursor-agent", bin_env: "IMPECCABLE_CURSOR_BIN",
         root: ".cursor", root_env: None, root_env_suffix: None, mcp_file: "mcp.json", mcp_in_home: false, mcp_manual_file: None,
         mcp_format: McpFormat::Json { section: "mcpServers" }, registration: Registration::Journal,
         rule: "rules/impeccable.mdc", rule_override: None, rule_existing_only: false, post_add: &["mcp", "enable", "impeccable"], follow_up: None,
@@ -493,7 +508,7 @@ fn kept_for_tests(harness: &str) -> bool {
 /// existing installs come clean on the next refresh. Returns one line per harness it changed.
 pub(crate) fn drop_unoffered(io: &Io) -> Vec<String> {
     let Some(home) = io.home() else { return Vec::new() };
-    let support = SUPPORT.iter().fold(home.join(SUPPORT_PARENT), |d, part| d.join(part));
+    let support = support_path(io, &home);
     let Ok(found) = installed_specs(OWNER) else { return Vec::new() };
     let mut said = Vec::new();
     for spec in found.committed.iter().filter(|s| !offered(&s.harness)) {
@@ -614,8 +629,9 @@ fn label(harness: &str) -> &'static str {
 struct Agent {
     description: &'static AgentDescription,
     harness: &'static str,
-    /// The agent's CLI, validated (absolute, an executable regular file).
-    executable: PathBuf,
+    /// The agent's CLI, validated (absolute, an executable regular file). `None` when the agent
+    /// is installed as an app or config folder without a CLI (such as app-only Cursor).
+    executable: Option<PathBuf>,
     /// The root selected by the agent description and its optional environment override.
     root: PathBuf,
     /// The file that holds the agent's global (user-scope) MCP servers.
@@ -633,15 +649,60 @@ pub(crate) fn connect(io: &Io) -> Result<String> {
 /// `loop connect [--agent claude|codex|antigravity]`: the full text report, sign-in and follow-up
 /// steps included, for every agent or just the one named.
 pub(crate) fn connect_only(io: &Io, only: Option<&str>) -> Result<String> {
-    connect_text(io, only).0
+    match connect_agents(io, only) {
+        Err(e) => Err(e),
+        Ok((out, connected, failed, _)) => connect_report(out, only, connected, failed),
+    }
 }
 
 /// [`connect_only`], plus the agents this run connected: when one agent fails, the
 /// others are still connected and the result is an error naming the failure.
-pub(crate) fn connect_text(io: &Io, only: Option<&str>) -> (Result<String>, Vec<String>) {
+/// When agents connected, also handles Loop's single sign-in handoff: if not
+/// signed in yet and Loop is running interactively, signs in with `loop=1` and
+/// hands off at once; if already signed in, skips the handoff (existing grants
+/// have no `loop=1` opt-in) and tells the person Loop will ask in the browser.
+pub(crate) fn connect_text(io: &mut Io, only: Option<&str>) -> (Result<String>, Vec<String>) {
     match connect_agents(io, only) {
         Err(e) => (Err(e), Vec::new()),
-        Ok((out, connected, failed, rows)) => {
+        Ok((mut out, connected, failed, rows)) => {
+            if connected > 0 {
+                if let Ok(home) = home(io) {
+                    let account_url = target().account;
+                    if impeccable_account::sign_in_offered_for(&target_env(io), &io.cwd) {
+                        if signed_in(io) {
+                            out.push_str("Loop will ask you to sign in once in the browser.\n");
+                        } else if (io.stdin_is_tty || io.env_truthy("IMPECCABLE_NO_BROWSER"))
+                            && crate::loop_signin::socket_ready(&home, account_url)
+                        {
+                            let before = io.env.insert(ACCOUNT_VAR.into(), account_url.into());
+                            let login = impeccable_account::login_for_loop(io);
+                            match before {
+                                Some(v) => { io.env.insert(ACCOUNT_VAR.into(), v); }
+                                None => { io.env.remove(ACCOUNT_VAR); }
+                            }
+                            match login {
+                                impeccable_account::LoginOutcome::SignedIn(_) => {
+                                    // Drop stale per-agent "Sign in: run impeccable login." hints now that connect just signed in.
+                                    out = out
+                                        .lines()
+                                        .filter(|l| !l.trim_start().starts_with("Sign in: "))
+                                        .map(|l| format!("{l}\n"))
+                                        .collect();
+                                    if let Some(line) = crate::loop_signin::message(
+                                        &crate::loop_signin::handoff(io, &home, account_url),
+                                    ) {
+                                        out.push_str(&line);
+                                    }
+                                }
+                                impeccable_account::LoginOutcome::Already
+                                | impeccable_account::LoginOutcome::Failed => {
+                                    out.push_str("Loop will ask you to sign in once in the browser.\n");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let agents = rows
                 .iter()
                 .filter(|r| r["result"] == "connected")
@@ -700,7 +761,7 @@ fn connect_agents(io: &Io, only: Option<&str>) -> Result<(String, usize, usize, 
     }
     let sign_in = sign_in(io);
     // Checked before any agent's configuration changes.
-    let support = support_dir(&home)?;
+    let support = support_dir(io, &home)?;
     let _lock = lock(&support)?;
     // Taken second, as --mcp-only takes it alone, so the two never add at once.
     let _mcp_lock = mcp_lock(io)?;
@@ -749,8 +810,14 @@ fn connect_agents(io: &Io, only: Option<&str>) -> Result<(String, usize, usize, 
                 let mut upgraded = Vec::new();
                 let mut upgrade_failures = Vec::new();
                 if harness == "claude" {
+                    let committed = installed_specs(OWNER).map(|f| f.committed).unwrap_or_default();
                     for extra_root in other_claude_hook_folders(io, &home, &agent, &helper, &support) {
-                        match upgrade_claude_hooks(&home, &agent, extra_root.clone(), &helper, &support) {
+                        let extra_canon = fs::canonicalize(&extra_root).unwrap_or_else(|_| extra_root.clone());
+                        let existing = committed.iter().find(|s| {
+                            s.harness == "claude"
+                                && fs::canonicalize(&s.root).unwrap_or_else(|_| s.root.clone()) == extra_canon
+                        });
+                        match upgrade_folder_hooks(io, &home, agent.description, extra_root.clone(), &helper, &support, existing) {
                             Ok(true) => upgraded.push(extra_root),
                             Ok(false) => {}
                             Err(e) => upgrade_failures.push((extra_root, e)),
@@ -808,6 +875,250 @@ fn connect_agents(io: &Io, only: Option<&str>) -> Result<(String, usize, usize, 
     Ok((out, connected, failed, rows))
 }
 
+/// `loop connect --upgrade|--check [--agent claude|codex|cursor|antigravity] --json`:
+/// upgrade-only pass over every config folder that already carries Loop hooks, reporting
+/// per folder the hooks it had, the hooks it added (or would add when `check_only` is true),
+/// and whether it was skipped, plus this CLI's plain semver release version.
+/// When `check_only` is true, nothing is written and no lock is taken.
+/// Never wires a folder without Loop hooks, and never rewrites `mcpServers` or rule lines.
+pub(crate) fn upgrade_json(io: &Io, only: Option<&str>, check_only: bool) -> (Value, bool) {
+    let version_cli = cli_version(io);
+    let err = |msg: String| (json!({ "ok": false, "cliVersion": version_cli, "error": msg }), false);
+    if let Some(h) = only {
+        if description(h).is_none() {
+            return err(format!("Unknown agent: {h}. Use {}.", offered_harnesses()));
+        }
+        if !offered(h) {
+            return err(not_offered(h));
+        }
+    }
+    if check_only {
+        let _ = init_target(io);
+    } else if let Err(e) = init_target(io) {
+        return err(e);
+    }
+    let home = match home(io) {
+        Ok(h) => h,
+        Err(e) => return err(e),
+    };
+    let helper = home.join(APP).join(HELPER);
+    if !helper.is_file() {
+        return err(missing_loop(&helper));
+    }
+    let support = if check_only {
+        support_path(io, &home)
+    } else {
+        match support_dir(io, &home) {
+            Ok(s) => s,
+            Err(e) => return err(e),
+        }
+    };
+    let _lock = if check_only {
+        None
+    } else {
+        match lock(&support) {
+            Ok(l) => Some(l),
+            Err(e) => return err(e),
+        }
+    };
+    let version = bundle_version(&helper);
+    let installed_loop = version.as_deref().and_then(loop_version);
+    let committed = installed_specs(OWNER).map(|f| f.committed).unwrap_or_default();
+    let mut folders = Vec::new();
+    let mut failed = 0usize;
+    let mut launcher: Option<Result<()>> = None;
+    for d in AGENTS {
+        if !offered(d.harness) || only.is_some_and(|h| h != d.harness) {
+            continue;
+        }
+        for root in upgrade_candidates(io, &home, d, &support, &committed) {
+            let had = existing_loop_hooks(d, &root, &helper);
+            let path_str = root.display().to_string();
+            if had.is_empty() {
+                folders.push(json!({
+                    "agent": d.harness,
+                    "path": path_str,
+                    "had": [],
+                    "added": [],
+                    "skipped": true,
+                    "reason": "no_loop_hooks",
+                }));
+                continue;
+            }
+            if update_step(d, installed_loop.as_ref()).is_some() {
+                folders.push(json!({
+                    "agent": d.harness,
+                    "path": path_str,
+                    "had": had,
+                    "added": [],
+                    "skipped": true,
+                    "reason": "loop_update_required",
+                }));
+                continue;
+            }
+            if check_only {
+                let added: Vec<String> = desired_loop_hooks(d, installed_loop.as_ref())
+                    .into_iter()
+                    .filter(|h| !had.contains(h))
+                    .collect();
+                folders.push(json!({
+                    "agent": d.harness,
+                    "path": path_str,
+                    "had": had,
+                    "added": added,
+                    "skipped": false,
+                }));
+                continue;
+            }
+            if d.harness == "claude" {
+                let ready = launcher.get_or_insert_with(|| {
+                    let _mcp_lock = mcp_lock(io)?;
+                    write_launcher(io)
+                });
+                if let Err(e) = ready {
+                    failed += 1;
+                    folders.push(json!({
+                        "agent": d.harness,
+                        "path": path_str,
+                        "had": had,
+                        "added": [],
+                        "skipped": false,
+                        "error": format!("couldn't refresh the Impeccable launcher: {e}"),
+                    }));
+                    continue;
+                }
+            }
+            let root_canon = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+            let existing = committed.iter().find(|s| {
+                s.harness == d.harness
+                    && fs::canonicalize(&s.root).unwrap_or_else(|_| s.root.clone()) == root_canon
+            });
+            match upgrade_folder_hooks(io, &home, d, root.clone(), &helper, &support, existing) {
+                Ok(_) => {
+                    let after = existing_loop_hooks(d, &root, &helper);
+                    let added: Vec<String> = after.into_iter().filter(|h| !had.contains(h)).collect();
+                    folders.push(json!({
+                        "agent": d.harness,
+                        "path": path_str,
+                        "had": had,
+                        "added": added,
+                        "skipped": false,
+                    }));
+                }
+                Err(e) => {
+                    failed += 1;
+                    let after = existing_loop_hooks(d, &root, &helper);
+                    let added: Vec<String> = after.into_iter().filter(|h| !had.contains(h)).collect();
+                    folders.push(json!({
+                        "agent": d.harness,
+                        "path": path_str,
+                        "had": had,
+                        "added": added,
+                        "skipped": false,
+                        "error": e,
+                    }));
+                }
+            }
+        }
+    }
+    let ok = failed == 0;
+    (
+        json!({
+            "ok": ok,
+            "cliVersion": version_cli,
+            "loopVersion": version,
+            "folders": folders,
+        }),
+        ok,
+    )
+}
+
+/// Human-readable form of `loop connect --upgrade` / `loop connect --check`.
+pub(crate) fn upgrade_text(io: &Io, only: Option<&str>, check_only: bool) -> Result<String> {
+    let (value, ok) = upgrade_json(io, only, check_only);
+    if let Some(e) = value["error"].as_str() {
+        return Err(e.to_string());
+    }
+    let home = home(io).unwrap_or_default();
+    let (upgraded, errors) = format_upgrade_folders(&home, &value, check_only);
+    if !ok {
+        let mut out = upgraded;
+        out.push_str(&errors);
+        return Err(out.trim_end().to_string());
+    }
+    if upgraded.is_empty() {
+        Ok("Loop hooks are already up to date.\n".into())
+    } else {
+        Ok(upgraded)
+    }
+}
+
+/// Best-effort hook upgrade rerun by `impeccable loop update` so new hooks reach every
+/// already-hooked folder with no extra step. Silent when no folder changed.
+pub(crate) fn upgrade_after_update(io: &Io) -> (String, Option<String>) {
+    let (value, ok) = upgrade_json(io, None, false);
+    if let Some(e) = value["error"].as_str() {
+        return (String::new(), Some(e.to_string()));
+    }
+    let home = home(io).unwrap_or_default();
+    let (upgraded, errors) = format_upgrade_folders(&home, &value, false);
+    (upgraded, (!ok && !errors.is_empty()).then_some(errors))
+}
+
+fn format_upgrade_folders(home: &Path, value: &Value, check_only: bool) -> (String, String) {
+    let (mut upgraded, mut errors) = (String::new(), String::new());
+    for f in value["folders"].as_array().into_iter().flatten() {
+        let path = Path::new(f["path"].as_str().unwrap_or_default());
+        let display = tilde(home, path);
+        if let Some(e) = f["error"].as_str() {
+            errors.push_str(&format!("Couldn't upgrade Loop hooks in {display}: {e}\n"));
+            continue;
+        }
+        if f["skipped"] == true {
+            if f["reason"] == "loop_update_required" {
+                let agent = f["agent"].as_str().map(label).unwrap_or("this agent");
+                upgraded.push_str(&format!(
+                    "Skipped Loop hooks in {display}: update Loop to use it with {agent}: impeccable loop update\n"
+                ));
+            }
+            continue;
+        }
+        let added: Vec<&str> = f["added"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if !added.is_empty() {
+            if check_only {
+                upgraded.push_str(&format!(
+                    "Would upgrade Loop hooks in {display} (would add {}).\n",
+                    added.join(", ")
+                ));
+            } else {
+                upgraded.push_str(&format!(
+                    "Upgraded Loop hooks in {display} (added {}).\n",
+                    added.join(", ")
+                ));
+            }
+        }
+    }
+    (upgraded, errors)
+}
+
+fn desired_loop_hooks(d: &AgentDescription, installed_loop: Option<&semver::Version>) -> Vec<String> {
+    let mut out = Vec::new();
+    for h in d.hooks {
+        if h.since.as_ref().is_none_or(|gate| installed_loop.is_some_and(|v| v >= gate)) {
+            let name = format!("{}:{}", h.event, h.kind);
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        }
+    }
+    out
+}
+
 /// `loop status [--json]`: what Loop and each agent look like right now, read only.
 /// Nothing is written and no lock is taken; the agents' CLIs are never run.
 pub(crate) fn status(io: &Io) -> Result<Value> {
@@ -821,9 +1132,7 @@ pub(crate) fn status(io: &Io) -> Result<Value> {
     let loop_installed = helper.is_file();
     let version = bundle_version(&helper);
     let loop_version = version.as_deref().and_then(loop_version);
-    let support = SUPPORT
-        .iter()
-        .fold(home.join(SUPPORT_PARENT), |d, part| d.join(part));
+    let support = support_path(io, &home);
     let installed = installed_specs(OWNER).map(|f| f.committed).unwrap_or_default();
     let mut agents = Vec::new();
     for d in AGENTS {
@@ -898,7 +1207,7 @@ fn record_enabled(support: &Path, d: &AgentDescription, root: &Path) -> bool {
 /// no agent CLI runs. The Loop line goes wherever that agent's one source is (`switch_sync::source`).
 pub(crate) fn loop_enabled_for(io: &Io, harness: &str, root: &Path) -> bool {
     let Ok(home) = home(io) else { return false };
-    let support = SUPPORT.iter().fold(home.join(SUPPORT_PARENT), |d, part| d.join(part));
+    let support = support_path(io, &home);
     AGENTS.iter().find(|d| d.harness == harness).is_some_and(|d| record_enabled(&support, d, root))
 }
 
@@ -1264,10 +1573,12 @@ fn connect_one(io: &Io, agent: &Agent, helper: &Path, support: &Path) -> Result<
     // 5. Codex runs the hooks only once they are trusted (REN-2057). Last, so nothing
     // after it can roll the hooks back. When Codex can't do it (an older Codex, or one
     // that won't start), the engine's own step stays: approve them in /hooks.
-    if agent.harness == "codex"
-        && codex_trust::trust(&agent.executable, &agent.root, &commands(&spec)).is_ok()
-    {
-        manual.retain(|m| m != "Approve hooks via /hooks");
+    if agent.harness == "codex" {
+        if let Some(exe) = agent.executable.as_deref() {
+            if codex_trust::trust(exe, &agent.root, &commands(&spec)).is_ok() {
+                manual.retain(|m| m != "Approve hooks via /hooks");
+            }
+        }
     }
     Ok(manual)
 }
@@ -1285,7 +1596,7 @@ pub(crate) fn disconnect(io: &Io) -> Result<String> {
     // the account only decides whether a recorded entry still matches.
     let _ = init_target(io);
     let home = home(io)?;
-    let support = support_dir(&home)?;
+    let support = support_dir(io, &home)?;
     let _lock = lock(&support)?;
     let mut out = String::new();
     let mut failed = false;
@@ -1411,14 +1722,61 @@ pub(crate) fn disconnect(io: &Io) -> Result<String> {
     cleanup_rule_paths(&support, new_files)?;
     if out.is_empty() {
         out.push_str("Nothing to disconnect.\n");
+        if let Some(hint) = legacy_isolated_journal_hint(io, &home) {
+            out.push_str(&hint);
+        }
     }
     if failed {
         return Err(out.trim_end().to_string());
     }
-    if out != "Nothing to disconnect.\n" {
+    if !out.starts_with("Nothing to disconnect.\n") {
         tell_how_we_build(io, false);
     }
     Ok(out)
+}
+
+/// Read-only upgrade hint when an isolated `IMPECCABLE_HOME` finds no journals in its own
+/// `<IMPECCABLE_HOME>/agents` folder: earlier CLI versions wrote journals for redirected
+/// profiles into `~/.impeccable/agents`, so surface any redirected Loop journals there
+/// without mutating `~/.impeccable/agents` or real default-home installations.
+fn legacy_isolated_journal_hint(io: &Io, home: &Path) -> Option<String> {
+    if !crate::install_sign_in::own_home(&io.env) {
+        return None;
+    }
+    if io.env("IMPECCABLE_AGENTS_HOME").is_some_and(|v| !v.is_empty()) {
+        return None;
+    }
+    let legacy_dir = home.join(".impeccable/agents");
+    let found = installed_specs_in(&legacy_dir, OWNER).ok()?;
+    let default_roots: Vec<PathBuf> = AGENTS
+        .iter()
+        .map(|d| {
+            let p = home.join(d.root);
+            fs::canonicalize(&p).unwrap_or(p)
+        })
+        .collect();
+    let mut legacy_redirected: Vec<String> = found
+        .committed
+        .iter()
+        .chain(&found.pending)
+        .filter(|s| {
+            let canon = fs::canonicalize(&s.root).unwrap_or_else(|_| s.root.clone());
+            !default_roots.contains(&canon)
+        })
+        .map(|s| format!("{} ({})", label(&s.harness), s.root.display()))
+        .collect();
+    legacy_redirected.sort();
+    legacy_redirected.dedup();
+    if legacy_redirected.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Earlier connections for redirected profiles were recorded in {}: {}.\nTo remove them without affecting default-home connections, undo each profile with IMPECCABLE_AGENTS_HOME={} impeccable agents undo, or run IMPECCABLE_AGENTS_HOME={} impeccable loop disconnect to remove every journal stored there.\n",
+        tilde(home, &legacy_dir),
+        legacy_redirected.join(", "),
+        legacy_dir.display(),
+        legacy_dir.display(),
+    ))
 }
 
 /// The Loop step on the person's own How we build follows a connect or disconnect here, so the page,
@@ -1484,8 +1842,33 @@ fn test_guard(io: &Io, paths: &[&Path]) {
 
 const TEST_REAL_HOME: &str = "IMPECCABLE_TEST_REAL_HOME";
 
+fn cursor_app_present(app_roots: &[PathBuf], cursor_root: &Path) -> bool {
+    cursor_root.is_dir()
+        || app_roots.iter().any(|base| CURSOR_APP_BUNDLES.iter().any(|bundle| base.join(bundle).is_dir()))
+}
+
+fn canonical_target(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut cursor = path;
+    while let (Some(name), Some(parent)) = (cursor.file_name(), cursor.parent()) {
+        tail.push(name.to_os_string());
+        if let Ok(canon) = fs::canonicalize(parent) {
+            let mut out = canon;
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        cursor = parent;
+    }
+    path.to_path_buf()
+}
+
 fn agent(io: &Io, home: &Path, harness: &'static str) -> Option<Agent> {
-    let executable = resolve(io, harness)?;
+    let d = description(harness)?;
     // A relative folder means what it means to the agent started from here: resolved
     // against this directory, never dropped (that would connect the default account).
     let var = |name: &str| {
@@ -1499,15 +1882,48 @@ fn agent(io: &Io, home: &Path, harness: &'static str) -> Option<Agent> {
                     .collect::<PathBuf>()
             })
     };
-    let d = description(harness)?;
     let custom = d.root_env.and_then(var);
     let root = custom.as_ref().map(|p| d.root_env_suffix.map_or_else(|| p.clone(), |suffix| p.join(suffix)))
         .unwrap_or_else(|| home.join(d.root));
     let mcp_root = if d.mcp_in_home { custom.as_deref().unwrap_or(home) } else { &root };
-    test_guard(io, &[&root, &mcp_root.join(d.mcp_file)]);
+    let mcp_file = mcp_root.join(d.mcp_file);
+    // Isolated IMPECCABLE_HOME: never touch unredirected or default-HOME agent config dirs
+    // (~/.cursor, ~/.gemini, ~/.claude, ~/.codex, etc.) or default MCP files (e.g. ~/.claude.json
+    // when CLAUDE_CONFIG_DIR=$HOME). Only harnesses explicitly redirected away from HOME are seen.
+    if crate::install_sign_in::own_home(&io.env) {
+        let default_root = home.join(d.root);
+        let default_mcp = if d.mcp_in_home {
+            home.join(d.mcp_file)
+        } else {
+            default_root.join(d.mcp_file)
+        };
+        let same_as_default = custom.is_none()
+            || root == default_root
+            || canonical_target(&root) == canonical_target(&default_root)
+            || mcp_file == default_mcp
+            || canonical_target(&mcp_file) == canonical_target(&default_mcp);
+        if same_as_default {
+            return None;
+        }
+    }
+    let executable = match resolve(io, harness) {
+        Some(exe) => Some(exe),
+        None if harness == "cursor" && io.env(d.bin_env).is_none_or(str::is_empty) => {
+            let mut app_roots = vec![home.to_path_buf()];
+            if !cfg!(test) && io.env(TEST_REAL_HOME).is_none() {
+                app_roots.push(PathBuf::from("/"));
+            }
+            if !cursor_app_present(&app_roots, &root) {
+                return None;
+            }
+            None
+        }
+        None => return None,
+    };
+    test_guard(io, &[&root, &mcp_file]);
     Some(Agent {
         description: d, harness: d.harness, executable,
-        mcp_file: mcp_root.join(d.mcp_file),
+        mcp_file,
         env: d.root_env.map(|name| (name, d.root_env_suffix.map_or_else(|| root.clone(), |_| root.parent().unwrap().to_path_buf()))).filter(|_| !d.mcp_in_home || custom.is_some()),
         root,
     })
@@ -1527,7 +1943,7 @@ fn recorded_target(support: &Path, harness: &str, root: &Path) -> Option<Agent> 
     });
     Some(Agent {
         description: d, harness: d.harness,
-        executable: PathBuf::new(),
+        executable: None,
         root: root.to_path_buf(),
         mcp_file,
         env,
@@ -1683,8 +2099,8 @@ fn ours(entry: &Value) -> bool {
 
 /// The agent's CLI with exactly the configuration selection connect saw, run outside
 /// any project so project settings play no part.
-fn cli(agent: &Agent, args: &[&str]) -> Command {
-    let mut cmd = Command::new(&agent.executable);
+fn cli(executable: &Path, agent: &Agent, args: &[&str]) -> Command {
+    let mut cmd = Command::new(executable);
     cmd.args(args).stdin(Stdio::null());
     match &agent.env {
         Some((k, v)) => {
@@ -1703,11 +2119,12 @@ fn cli(agent: &Agent, args: &[&str]) -> Command {
     cmd
 }
 
-/// Run the description's approval command after the MCP entry is in place.
+/// Run the description's approval command after the MCP entry is in place (when a CLI is present).
 fn post_add(agent: &Agent) -> Result<()> {
     let args = agent.description.post_add;
     if args.is_empty() { return Ok(()); }
-    let out = cli(agent, args).output().map_err(|e| e.to_string())?;
+    let Some(exe) = agent.executable.as_deref() else { return Ok(()); };
+    let out = cli(exe, agent, args).output().map_err(|e| e.to_string())?;
     if out.status.success() { Ok(()) } else { Err(format!("{} refused to enable impeccable.", agent.description.label)) }
 }
 
@@ -1715,11 +2132,14 @@ fn post_add(agent: &Agent) -> Result<()> {
 /// The agent's own messages ("Added global MCP server…", "File modified: …") are kept out of
 /// connect's output, which says the outcome itself; a refusal ends with the agent's last line.
 fn run_cli(agent: &Agent, args: &[String]) -> Result<()> {
+    let Some(exe) = agent.executable.as_deref() else {
+        return Err(format!("{} CLI is not installed.", agent.description.label));
+    };
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let log_path = std::env::temp_dir().join(format!("impeccable-connect-{}-{nanos}.log", std::process::id()));
     let log = std::fs::File::create(&log_path).map_err(|e| e.to_string())?;
-    let spawned = cli(agent, &args)
+    let spawned = cli(exe, agent, &args)
         .stdout(log.try_clone().map_err(|e| e.to_string())?)
         .stderr(log)
         .spawn();
@@ -1857,6 +2277,19 @@ fn journal_spec(agent: &Agent) -> Spec {
     }
 }
 
+fn hook_file(harness: &str, root: &Path) -> Option<PathBuf> {
+    match harness {
+        "claude" => Some(root.join("settings.json")),
+        "codex" | "cursor" => Some(root.join("hooks.json")),
+        "antigravity" => Some(root.join("config/hooks.json")),
+        _ => None,
+    }
+}
+
+fn hooks_key(harness: &str) -> &'static str {
+    if harness == "antigravity" { OWNER } else { "hooks" }
+}
+
 /// Takes the hand-written forms of Loop's hooks out of the agent's hook file: the helper
 /// run directly with quoted arguments (`'<helper>' 'claude' 'register'`), or the older
 /// `needs-you-hook.mjs` script, for this agent and one of connect's kinds. When
@@ -1866,13 +2299,12 @@ fn journal_spec(agent: &Agent) -> Spec {
 /// the rewritten bytes when the file changed. Nothing else is touched: another agent's
 /// hooks, other kinds and every other command stay.
 fn drop_legacy_hooks(agent: &Agent, helper: &Path, spec: &Spec, keep_written: bool) -> Result<Option<Vec<u8>>> {
-    let file = match agent.harness {
-        "claude" => agent.root.join("settings.json"),
-        "codex" | "cursor" => agent.root.join("hooks.json"),
-        _ => return Ok(None),
+    let Some(file) = hook_file(agent.harness, &agent.root) else {
+        return Ok(None);
     };
     let Ok(bytes) = fs::read(&file) else { return Ok(None) };
     let Ok(mut doc) = serde_json::from_slice::<Value>(&bytes) else { return Ok(None) };
+    let key = hooks_key(agent.harness);
     let kinds: Vec<&str> = agent.description.hooks.iter().map(|h| h.kind).collect();
     let written: Vec<&str> = if keep_written {
         spec.hooks.iter().map(|h| h.command.as_str()).collect()
@@ -1881,7 +2313,7 @@ fn drop_legacy_hooks(agent: &Agent, helper: &Path, spec: &Spec, keep_written: bo
     };
     let legacy = |c: &str| !written.contains(&c) && legacy_hook(c, helper, agent.harness, &kinds);
     let mut removed = 0;
-    for entries in doc.get_mut("hooks").and_then(Value::as_object_mut).into_iter().flat_map(|e| e.values_mut()).filter_map(Value::as_array_mut) {
+    for entries in doc.get_mut(key).and_then(Value::as_object_mut).into_iter().flat_map(|e| e.values_mut()).filter_map(Value::as_array_mut) {
         entries.retain_mut(|entry| {
             if let Some(c) = entry.get("command").and_then(Value::as_str) {
                 let keep = !legacy(c);
@@ -1895,7 +2327,7 @@ fn drop_legacy_hooks(agent: &Agent, helper: &Path, spec: &Spec, keep_written: bo
             before == 0 || !commands.is_empty()
         });
     }
-    if let Some(map) = doc.get_mut("hooks").and_then(Value::as_object_mut) {
+    if let Some(map) = doc.get_mut(key).and_then(Value::as_object_mut) {
         map.retain(|_, v| !v.as_array().is_some_and(Vec::is_empty));
     }
     if removed == 0 {
@@ -1925,36 +2357,153 @@ fn is_loop_helper(path: &str, helper: &str) -> bool {
     path == helper || path.ends_with("/Impeccable Loop.app/Contents/MacOS/loop-hook")
 }
 
-/// Whether `root/settings.json` already carries at least one Loop hook for Claude Code.
-fn has_claude_loop_hooks(root: &Path, helper: &Path) -> bool {
-    let Ok(bytes) = fs::read(root.join("settings.json")) else {
-        return false;
+fn loop_hook_kind(command: &str, helper: &str, harness: &str) -> Option<String> {
+    let tail = command.rsplit_once("|| exec ").map_or(command, |(_, t)| t);
+    let words = shell_words(tail);
+    match words.as_slice() {
+        [h, a, k] if a == harness && is_loop_helper(h, helper) => Some(k.clone()),
+        [_, script, a, _, k] if a == harness && script.ends_with("/needs-you-hook.mjs") => Some(k.clone()),
+        _ => None,
+    }
+}
+
+/// Loop hooks currently present in `root`'s hook file for `d`, named `"<Event>:<kind>"`
+/// in `d.hooks` canonical order (followed by any extra/legacy event:kind sorted).
+fn existing_loop_hooks(d: &AgentDescription, root: &Path, helper: &Path) -> Vec<String> {
+    let Some(file) = hook_file(d.harness, root) else {
+        return Vec::new();
+    };
+    let Ok(bytes) = fs::read(file) else {
+        return Vec::new();
     };
     let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else {
-        return false;
+        return Vec::new();
     };
-    let Some(hooks) = doc.get("hooks").and_then(Value::as_object) else {
-        return false;
+    let Some(hooks) = doc.get(hooks_key(d.harness)).and_then(Value::as_object) else {
+        return Vec::new();
     };
-    let helper = helper.to_string_lossy();
-    let is_loop_cmd = |c: &str| {
-        let tail = c.rsplit_once("|| exec ").map_or(c, |(_, t)| t);
-        let words = shell_words(tail);
-        match words.as_slice() {
-            [h, a, _k] => a == "claude" && is_loop_helper(h, &helper),
-            [_, script, a, _, _k] => a == "claude" && script.ends_with("/needs-you-hook.mjs"),
-            _ => false,
+    let helper_s = helper.to_string_lossy();
+    let mut found = std::collections::BTreeSet::new();
+    for (event, entries) in hooks {
+        for entry in entries.as_array().into_iter().flatten() {
+            if let Some(c) = entry.get("command").and_then(Value::as_str) {
+                if let Some(kind) = loop_hook_kind(c, &helper_s, d.harness) {
+                    found.insert(format!("{event}:{kind}"));
+                }
+            }
+            for h in entry.get("hooks").and_then(Value::as_array).into_iter().flatten() {
+                if let Some(c) = h.get("command").and_then(Value::as_str) {
+                    if let Some(kind) = loop_hook_kind(c, &helper_s, d.harness) {
+                        found.insert(format!("{event}:{kind}"));
+                    }
+                }
+            }
         }
-    };
-    hooks.values().filter_map(Value::as_array).flatten().any(|entry| {
-        entry.get("command").and_then(Value::as_str).is_some_and(is_loop_cmd)
-            || entry
-                .get("hooks")
-                .and_then(Value::as_array)
-                .into_iter()
+    }
+    let mut ordered = Vec::with_capacity(found.len());
+    for h in d.hooks {
+        let name = format!("{}:{}", h.event, h.kind);
+        if found.remove(&name) {
+            ordered.push(name);
+        }
+    }
+    ordered.extend(found);
+    ordered
+}
+
+/// Whether `root/settings.json` already carries at least one Loop hook for Claude Code.
+fn has_claude_loop_hooks(root: &Path, helper: &Path) -> bool {
+    description("claude").is_some_and(|d| !existing_loop_hooks(d, root, helper).is_empty())
+}
+
+/// Candidate config folders for `d` on this machine (env override, default folder,
+/// committed journals, Loop's install record, and for Claude sibling `~/.claude*` dirs).
+fn upgrade_candidates(
+    io: &Io,
+    home: &Path,
+    d: &AgentDescription,
+    support: &Path,
+    committed: &[Spec],
+) -> Vec<PathBuf> {
+    let isolated = crate::install_sign_in::own_home(&io.env);
+    let mut candidates = Vec::new();
+    if let Some(name) = d.root_env {
+        if let Some(v) = io.env(name).filter(|v| !v.is_empty()) {
+            let p: PathBuf = io
+                .cwd
+                .join(v)
+                .components()
+                .filter(|c| !matches!(c, std::path::Component::CurDir))
+                .collect();
+            let p = d.root_env_suffix.map_or(p.clone(), |suffix| p.join(suffix));
+            candidates.push(p);
+        }
+    }
+    if !isolated {
+        candidates.push(home.join(d.root));
+    }
+    for s in committed {
+        if s.harness == d.harness {
+            candidates.push(s.root.clone());
+        }
+    }
+    if let Some(rec) = read_record(support, d.harness) {
+        if let Some(dir) = rec["configDir"].as_str() {
+            candidates.push(PathBuf::from(dir));
+        }
+        for acc in rec["accounts"].as_array().into_iter().flatten() {
+            if let Some(dir) = acc.as_str() {
+                candidates.push(PathBuf::from(dir));
+            }
+        }
+    }
+    // Under an isolated IMPECCABLE_HOME, keep redirected env overrides and recorded scratch
+    // profiles from isolated journals and support records, and skip the real HOME scan.
+    if !isolated && d.harness == "claude" {
+        if let Ok(entries) = fs::read_dir(home) {
+            let mut siblings: Vec<PathBuf> = entries
                 .flatten()
-                .any(|h| h.get("command").and_then(Value::as_str).is_some_and(is_loop_cmd))
-    })
+                .filter_map(|e| {
+                    let path = e.path();
+                    let name = e.file_name();
+                    let name = name.to_str()?;
+                    (name == ".claude" || (name.starts_with(".claude") && path.is_dir())).then_some(path)
+                })
+                .collect();
+            siblings.sort();
+            candidates.extend(siblings);
+        }
+    }
+    let home_canon = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    let default_root = home.join(d.root);
+    let default_canon = fs::canonicalize(&default_root).unwrap_or(default_root);
+    let mut seen = Vec::new();
+    let mut out = Vec::new();
+    for root in candidates {
+        if !root.is_absolute() || !root.is_dir() {
+            continue;
+        }
+        let canon = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        if isolated
+            && (canon == default_canon
+                || (d.mcp_in_home && canon == home_canon)
+                || (d.harness == "claude"
+                    && canon.parent() == Some(home_canon.as_path())
+                    && canon
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n == ".claude" || n.starts_with(".claude"))))
+        {
+            continue;
+        }
+        if seen.contains(&canon) {
+            continue;
+        }
+        test_guard(io, &[&root]);
+        seen.push(canon);
+        out.push(root);
+    }
+    out
 }
 
 /// Other Claude Code config folders on this machine that already carry Loop hooks
@@ -1968,102 +2517,78 @@ fn other_claude_hook_folders(
     helper: &Path,
     support: &Path,
 ) -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Ok(found) = installed_specs(OWNER) {
-        for s in found.committed {
-            if s.harness == "claude" {
-                candidates.push(s.root);
-            }
-        }
-    }
-    if let Some(rec) = read_record(support, "claude") {
-        if let Some(dir) = rec["configDir"].as_str() {
-            candidates.push(PathBuf::from(dir));
-        }
-        for acc in rec["accounts"].as_array().into_iter().flatten() {
-            if let Some(dir) = acc.as_str() {
-                candidates.push(PathBuf::from(dir));
-            }
-        }
-    }
-    candidates.push(home.join(primary.description.root));
-    if let Ok(entries) = fs::read_dir(home) {
-        let mut siblings: Vec<PathBuf> = entries
-            .flatten()
-            .filter_map(|e| {
-                let path = e.path();
-                let name = e.file_name();
-                let name = name.to_str()?;
-                (name == ".claude" || (name.starts_with(".claude") && path.is_dir())).then_some(path)
-            })
-            .collect();
-        siblings.sort();
-        candidates.extend(siblings);
-    }
+    let committed = installed_specs(OWNER).map(|f| f.committed).unwrap_or_default();
     let primary_canon = fs::canonicalize(&primary.root).unwrap_or_else(|_| primary.root.clone());
-    let mut seen = vec![primary_canon];
-    let mut out = Vec::new();
-    for root in candidates {
-        if !root.is_absolute() || !root.is_dir() {
-            continue;
-        }
-        let canon = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-        if seen.contains(&canon) {
-            continue;
-        }
-        test_guard(io, &[&root]);
-        if has_claude_loop_hooks(&root, helper) {
-            seen.push(canon);
-            out.push(root);
-        }
-    }
-    out
+    upgrade_candidates(io, home, primary.description, support, &committed)
+        .into_iter()
+        .filter(|root| {
+            let canon = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+            canon != primary_canon && has_claude_loop_hooks(root, helper)
+        })
+        .collect()
 }
 
-/// Upgrade Loop's hooks in another Claude Code config folder that already has Loop hooks,
-/// without touching its MCP server configuration or moving `configDir` off `primary`.
-/// Returns `Ok(true)` when `settings.json` changed.
-fn upgrade_claude_hooks(
+/// Upgrade ONLY Loop's hooks in a config folder that already has Loop hooks, preserving
+/// any existing journal's non-hook entries (`mcpServers`, approvals, rule lines) untouched
+/// and never moving `configDir` off the primary account.
+/// Returns `Ok(true)` when the hook file changed.
+fn upgrade_folder_hooks(
+    io: &Io,
     home: &Path,
-    primary: &Agent,
+    d: &'static AgentDescription,
     root: PathBuf,
     helper: &Path,
     support: &Path,
+    existing_journal: Option<&Spec>,
 ) -> Result<bool> {
-    let default_root = home.join(primary.description.root);
-    let is_default = root == default_root;
-    let extra = Agent {
-        description: primary.description,
-        harness: primary.harness,
-        executable: primary.executable.clone(),
-        mcp_file: if is_default {
-            home.join(primary.description.mcp_file)
+    let target_root = existing_journal.map_or(root, |s| s.root.clone());
+    let default_root = home.join(d.root);
+    let is_default = target_root == default_root;
+    let target = Agent {
+        description: d,
+        harness: d.harness,
+        executable: None,
+        mcp_file: if d.mcp_in_home && is_default {
+            home.join(d.mcp_file)
         } else {
-            root.join(primary.description.mcp_file)
+            target_root.join(d.mcp_file)
         },
-        env: (!is_default).then(|| ("CLAUDE_CONFIG_DIR", root.clone())),
-        root,
+        env: (d.harness == "claude" && !is_default).then(|| ("CLAUDE_CONFIG_DIR", target_root.clone())),
+        root: target_root,
     };
-    let settings = extra.root.join("settings.json");
+    let Some(settings) = hook_file(target.harness, &target.root) else {
+        return Ok(false);
+    };
     let before = fs::read(&settings).ok();
-    let spec = spec(&extra, helper);
-    let was_installed = match run_spec("status", &spec) {
+    let fresh = spec(&target, helper);
+    let upgrade_spec = match existing_journal {
+        Some(existing) => preserve_existing_non_hook_targets(existing, fresh.hooks),
+        None => Spec {
+            mcp_entries: Default::default(),
+            mcp_servers: vec![],
+            mcp_approvals: vec![],
+            instruction: None,
+            wake_plugin: None,
+            ..fresh
+        },
+    };
+    let was_installed = match run_spec("status", &upgrade_spec) {
         Ok(s) => s["installed"] == true,
         Err((_, msg)) => return Err(format!("couldn't read its hooks: {msg}")),
     };
-    // Strip pre-existing Loop hooks (including commands matching `spec.hooks`) before
+    // Strip pre-existing Loop hooks (including commands matching `upgrade_spec.hooks`) before
     // creating a fresh journal so none are absorbed into the journal's baseline and left
     // behind on disconnect.
     let stripped = if !was_installed {
-        match drop_legacy_hooks(&extra, helper, &spec, false) {
+        match drop_legacy_hooks(&target, helper, &upgrade_spec, false) {
             Ok(written) => written,
             Err(e) => return Err(format!("couldn't take out its older Loop hooks: {e}")),
         }
     } else {
         None
     };
-    if let Err((_, msg)) = run_spec("apply", &spec) {
-        let err = match recover_spec(&spec) {
+    if let Err((_, msg)) = run_spec("apply", &upgrade_spec) {
+        let err = match recover_spec(&upgrade_spec) {
             Ok(r) if r["state"] == "conflict" => format!(
                 "{msg}; its half-applied hooks couldn't be rolled back because a file changed, see impeccable agents recover"
             ),
@@ -2082,13 +2607,13 @@ fn upgrade_claude_hooks(
         }
         finish_secondary_rollback(
             why,
-            run_spec("undo", &spec),
+            run_spec("undo", &upgrade_spec),
             &settings,
             before.as_deref(),
             stripped.as_deref(),
         )
     };
-    let status = match run_spec("status", &spec) {
+    let status = match run_spec("status", &upgrade_spec) {
         Ok(s) => s,
         Err((_, m)) => return Err(rollback_after_apply(m)),
     };
@@ -2099,17 +2624,63 @@ fn upgrade_claude_hooks(
         ));
     }
     if was_installed {
-        if let Err(e) = drop_legacy_hooks(&extra, helper, &spec, true) {
+        if let Err(e) = drop_legacy_hooks(&target, helper, &upgrade_spec, true) {
             return Err(format!("couldn't take out its older Loop hooks: {e}"));
         }
     }
-    record_extra_account(support, primary, &extra.root)?;
+    if target.harness == "claude" {
+        record_extra_account(support, target.harness, &target.root)?;
+    }
     let after = fs::read(&settings).ok();
     let changed = match (before.as_deref().and_then(|b| serde_json::from_slice::<Value>(b).ok()), after.as_deref().and_then(|b| serde_json::from_slice::<Value>(b).ok())) {
         (Some(a), Some(b)) => a != b,
         _ => before != after,
     };
+    if target.harness == "codex" {
+        let Some(exe) = resolve(io, "codex") else {
+            return Err("couldn't find codex to trust its hooks; approve them in Codex with /hooks".into());
+        };
+        if let Err(e) = codex_trust::trust(&exe, &target.root, &commands(&upgrade_spec)) {
+            return Err(format!("Codex didn't trust its hooks ({e}); approve them in Codex with /hooks"));
+        }
+    }
     Ok(changed)
+}
+
+/// Keep only the existing journal's non-hook entries whose target files still exist on disk,
+/// so `--upgrade` never recreates a deleted MCP config, approval file, or rule file, while
+/// leaving intact files untouched.
+fn preserve_existing_non_hook_targets(existing: &Spec, hooks: Vec<impeccable_agents::Hook>) -> Spec {
+    let mcp_path = match existing.harness.as_str() {
+        "cursor" => Some(existing.root.join("mcp.json")),
+        "copilot" => Some(existing.root.join("mcp-config.json")),
+        "opencode" => Some(existing.root.join("opencode.json")),
+        "antigravity" => Some(existing.root.join("config/mcp_config.json")),
+        _ => None,
+    };
+    let approvals_path = match existing.harness.as_str() {
+        "cursor" => Some(existing.root.join("cli-config.json")),
+        "antigravity" => Some(existing.root.join("antigravity-cli/settings.json")),
+        "codex" => Some(existing.root.join("config.toml")),
+        _ => None,
+    };
+    let rule = rule_file(&existing.harness, &existing.root);
+    Spec {
+        hooks,
+        mcp_servers: vec![],
+        mcp_entries: if mcp_path.is_some_and(|p| p.exists()) {
+            existing.mcp_entries.clone()
+        } else {
+            Default::default()
+        },
+        mcp_approvals: if approvals_path.is_some_and(|p| p.exists()) {
+            existing.mcp_approvals.clone()
+        } else {
+            vec![]
+        },
+        instruction: existing.instruction.clone().filter(|_| rule.exists()),
+        ..existing.clone()
+    }
 }
 
 fn restore_if_unchanged(
@@ -2151,8 +2722,8 @@ fn finish_secondary_rollback(
 
 /// Add another upgraded Claude config folder to `claude-install.json`'s `accounts`
 /// without moving `configDir` away from the primary folder `connect` just wired.
-fn record_extra_account(support: &Path, primary: &Agent, extra_root: &Path) -> Result<()> {
-    let Some(mut record) = read_record(support, primary.harness) else {
+fn record_extra_account(support: &Path, harness: &str, extra_root: &Path) -> Result<()> {
+    let Some(mut record) = read_record(support, harness) else {
         return Ok(());
     };
     let extra = extra_root.display().to_string();
@@ -2166,7 +2737,7 @@ fn record_extra_account(support: &Path, primary: &Agent, extra_root: &Path) -> R
     if !accounts.contains(&extra) {
         accounts.push(extra);
         record["accounts"] = json!(accounts);
-        publish(support, &format!("{}-install.json", primary.harness), &record)?;
+        publish(support, &format!("{harness}-install.json"), &record)?;
     }
     Ok(())
 }
@@ -2211,19 +2782,49 @@ fn spec(agent: &Agent, helper: &Path) -> Spec {
                 timeout: Some(h.timeout), run_async: h.background.then_some(true), async_rewake: h.background.then_some(true),
             }
         }).collect();
+    if agent.harness == "claude" {
+        spec.hooks.push(Hook {
+            event: "PostToolUse".into(),
+            matcher: Some("Bash".into()),
+            command: format!("{} designer-hook", quote(Path::new(&target().command))),
+            timeout: Some(5),
+            run_async: None,
+            async_rewake: None,
+        });
+    }
     if agent.description.approve_tools {
         spec.mcp_approvals.push(McpApproval { server: MCP_NAME.into(), mode: "approve".into() });
     }
     spec
 }
 
+/// Loop's support folder path without creating it: under `<IMPECCABLE_HOME>/loop-support` when
+/// `IMPECCABLE_HOME` is isolated (`own_home`), so isolated runs never read or mutate
+/// real Loop.app records or trip on real Codex config-dir conflicts.
+fn support_path(io: &Io, home: &Path) -> PathBuf {
+    if crate::install_sign_in::own_home(&io.env) {
+        if let Some(own) = io.env("IMPECCABLE_HOME").filter(|v| !v.is_empty()) {
+            return io.cwd.join(own).join("loop-support");
+        }
+    }
+    SUPPORT.iter().fold(home.join(SUPPORT_PARENT), |d, part| d.join(part))
+}
+
 /// Loop's support folder, made safe before anything else is written: each folder is the
 /// person's own and never a symlink, and the folders are 0700.
-fn support_dir(home: &Path) -> Result<PathBuf> {
-    let parent = home.join(SUPPORT_PARENT);
+fn support_dir(io: &Io, home: &Path) -> Result<PathBuf> {
+    let (parent, parts): (PathBuf, &[&str]) = if crate::install_sign_in::own_home(&io.env) {
+        if let Some(own) = io.env("IMPECCABLE_HOME").filter(|v| !v.is_empty()) {
+            (io.cwd.join(own), &["loop-support"])
+        } else {
+            (home.join(SUPPORT_PARENT), &SUPPORT)
+        }
+    } else {
+        (home.join(SUPPORT_PARENT), &SUPPORT)
+    };
     fs::create_dir_all(&parent).map_err(|e| e.to_string())?;
     let mut dir = parent;
-    for part in SUPPORT {
+    for part in parts {
         dir.push(part);
         match fs::symlink_metadata(&dir) {
             Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
@@ -2267,8 +2868,7 @@ fn support_dir(home: &Path) -> Result<PathBuf> {
 /// so the refresh's read of who is connected and its writes happen between connects.
 pub(crate) fn connect_guard(io: &Io) -> Result<Option<fs::File>> {
     let Some(home) = io.home() else { return Ok(None) };
-    let mut dir = home.join(SUPPORT_PARENT);
-    for part in SUPPORT { dir.push(part); }
+    let dir = support_path(io, &home);
     if !dir.is_dir() { return Ok(None); }
     lock(&dir).map(Some)
 }
@@ -2326,7 +2926,7 @@ fn lock_at(path: &Path) -> Result<fs::File> {
 /// Through [`agent`], so the test guard covers every caller.
 pub(crate) fn codex(io: &Io) -> Option<(PathBuf, PathBuf)> {
     let home = home(io).ok()?;
-    agent(io, &home, "codex").map(|a| (a.executable, a.root))
+    agent(io, &home, "codex").and_then(|a| Some((a.executable?, a.root)))
 }
 
 /// The stable launcher `write_launcher` keeps (`<impeccable home>/bin/mcp`), which runs the
@@ -2363,9 +2963,11 @@ fn write_record(support: &Path, agent: &Agent, enabled: bool) -> Result<()> {
     let mut record = json!({
         "enabled": enabled,
         "harness": agent.harness,
-        "executable": agent.executable.display().to_string(),
         "configDir": root,
     });
+    if let Some(exe) = &agent.executable {
+        record["executable"] = json!(exe.display().to_string());
+    }
     if agent.description.record == RecordLayout::Global { record.as_object_mut().unwrap().remove("configDir"); }
     if agent.description.record == RecordLayout::Accounts {
         record["accounts"] = json!(accounts);
@@ -2564,7 +3166,7 @@ pub(crate) fn offer_taste(io: &mut Io, agents: &[String], choice: Taste) -> (Str
     use std::io::IsTerminal;
     let (mut out, mut rows) = (String::new(), Vec::new());
     let Ok(home) = home(io) else { return (out, rows) };
-    let Ok(support) = support_dir(&home) else { return (out, rows) };
+    let Ok(support) = support_dir(io, &home) else { return (out, rows) };
     let targets = taste_targets(io, &home, agents);
     if targets.is_empty() {
         return (out, rows);
@@ -3014,6 +3616,50 @@ mod account_tests {
         );
         assert_eq!(msg, "bad");
         assert_eq!(fs::read(&settings).unwrap(), before);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cursor_app_present_detects_home_app_system_app_and_dot_cursor() {
+        let root = std::env::temp_dir().join(format!("connect-cursor-detect-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let home_root = root.join("home");
+        let sys_root = root.join("sys");
+        let dot_cursor = home_root.join(".cursor");
+        fs::create_dir_all(&home_root).unwrap();
+        fs::create_dir_all(&sys_root).unwrap();
+
+        let app_roots = vec![home_root.clone(), sys_root.clone()];
+        assert!(!cursor_app_present(&app_roots, &dot_cursor), "absent without Cursor.app or ~/.cursor");
+
+        // System /Applications/Cursor.app alone.
+        let sys_app = sys_root.join(CURSOR_APP_BUNDLES[0]);
+        fs::create_dir_all(&sys_app).unwrap();
+        assert!(cursor_app_present(&app_roots, &dot_cursor), "detected via system /Applications/Cursor.app");
+        fs::remove_dir_all(&sys_app).unwrap();
+
+        // System /Applications/Grok Build.app alone.
+        let sys_grok_app = sys_root.join(CURSOR_APP_BUNDLES[1]);
+        fs::create_dir_all(&sys_grok_app).unwrap();
+        assert!(cursor_app_present(&app_roots, &dot_cursor), "detected via system /Applications/Grok Build.app");
+        fs::remove_dir_all(&sys_grok_app).unwrap();
+
+        // User ~/Applications/Cursor.app alone.
+        let home_app = home_root.join(CURSOR_APP_BUNDLES[0]);
+        fs::create_dir_all(&home_app).unwrap();
+        assert!(cursor_app_present(&app_roots, &dot_cursor), "detected via ~/Applications/Cursor.app");
+        fs::remove_dir_all(&home_app).unwrap();
+
+        // User ~/Applications/Grok Build.app alone.
+        let home_grok_app = home_root.join(CURSOR_APP_BUNDLES[1]);
+        fs::create_dir_all(&home_grok_app).unwrap();
+        assert!(cursor_app_present(&app_roots, &dot_cursor), "detected via ~/Applications/Grok Build.app");
+        fs::remove_dir_all(&home_grok_app).unwrap();
+
+        // Existing ~/.cursor folder alone.
+        fs::create_dir_all(&dot_cursor).unwrap();
+        assert!(cursor_app_present(&app_roots, &dot_cursor), "detected via existing ~/.cursor");
 
         let _ = fs::remove_dir_all(&root);
     }

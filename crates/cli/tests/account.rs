@@ -264,6 +264,8 @@ fn login_offers_loop_connect_only_when_loop_is_installed_and_an_agent_is_not_con
     let fake = Fake::start();
     let mut env = fake.env("cli-login-loop");
     let home = std::path::PathBuf::from(&env["HOME"]);
+    // Use the default ~/.impeccable home first (Fake::env sets IMPECCABLE_HOME = HOME).
+    env.insert("IMPECCABLE_HOME".into(), home.join(".impeccable").display().to_string());
     // A `claude` on PATH is all status needs to see the agent; it is never run.
     let bin = home.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -274,6 +276,7 @@ fn login_offers_loop_connect_only_when_loop_is_installed_and_an_agent_is_not_con
     env.insert("PATH".into(), format!("{}:/usr/bin:/bin", bin.display()));
     // This Mac's own Antigravity app stays out of it.
     env.insert("IMPECCABLE_ANTIGRAVITY_BIN".into(), home.join("no-antigravity").display().to_string());
+    env.insert("IMPECCABLE_CURSOR_BIN".into(), home.join("no-cursor").display().to_string());
 
     let (out, err) = login_output(&env, &home);
     assert!(!err.contains("Loop"), "no Loop, no offer: {err}");
@@ -289,6 +292,15 @@ fn login_offers_loop_connect_only_when_loop_is_installed_and_an_agent_is_not_con
     );
     assert_eq!(out, "");
     // Not a terminal: nothing was connected.
+    assert!(!home.join(".claude.json").exists());
+
+    // Own IMPECCABLE_HOME (a walk or rehearsal): neither offers nor connects Loop, and prints the own-home notice once.
+    env.insert("IMPECCABLE_HOME".into(), home.join(".impeccable-scratch").display().to_string());
+    let (out, err) = login_output(&env, &home);
+    assert_eq!(err.matches("This sign-in has its own Impeccable home").count(), 1, "{err}");
+    assert!(!err.contains("Loop is installed"), "own home must not offer Loop: {err}");
+    assert!(!err.contains("Connect Claude Code"), "own home must not offer Loop: {err}");
+    assert_eq!(out, "");
     assert!(!home.join(".claude.json").exists());
 }
 
@@ -812,7 +824,7 @@ fn cursor_gets_personal_switches_in_an_untracked_rule_git_ignores_and_never_in_a
     let kept = std::fs::read(&exclude).unwrap();
     assert!(kept.starts_with(b"caf\xe9\n") && kept.ends_with(b"/.cursor/rules/impeccable.mdc\n"), "{kept:?}");
     let out = impeccable(&env, &["switches"]).current_dir(&project).output().unwrap();
-    assert!(String::from_utf8_lossy(&out.stdout).replace('\\', "/").contains("Cursor (this repository's .cursor/rules/impeccable.mdc): taste"), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(String::from_utf8_lossy(&out.stdout).replace('\\', "/").contains("Grok Build (this repository's .cursor/rules/impeccable.mdc): taste"), "{}", String::from_utf8_lossy(&out.stdout));
     // An edit in the repository's copy is never sent: the page's set wins there.
     let sent = fake.hits("/cli/v1/agents/me");
     std::fs::write(&rule, t.replace("<!-- impeccable end -->", "Keep UI at WCAG 2.2 AA: contrast, visible focus, keyboard use, labelled controls.\n<!-- impeccable end -->")).unwrap();
@@ -1382,6 +1394,8 @@ fn gemini_md_gets_the_loop_line_once_antigravity_is_connected() {
     let mut env = fake.env("switch-antigravity");
     env.insert("IMPECCABLE_NO_UPDATE_CHECK".into(), "1".into());
     let home = std::path::PathBuf::from(&env["HOME"]);
+    // Use the default ~/.impeccable home (Fake::env sets IMPECCABLE_HOME = HOME).
+    env.insert("IMPECCABLE_HOME".into(), home.join(".impeccable").display().to_string());
     let project = home.join("site");
     std::fs::create_dir_all(&project).unwrap();
     let git = |args: &[&str]| assert!(Command::new("git").args(args).current_dir(&project).output().unwrap().status.success());
@@ -1442,6 +1456,8 @@ fn every_catalog_harness_walks_loop_full_or_nothing() {
     let mut env = fake.env("walk-full-or-nothing");
     env.insert("IMPECCABLE_NO_UPDATE_CHECK".into(), "1".into());
     let home = std::path::PathBuf::from(&env["HOME"]);
+    // Use the default ~/.impeccable home (Fake::env sets IMPECCABLE_HOME = HOME).
+    env.insert("IMPECCABLE_HOME".into(), home.join(".impeccable").display().to_string());
     let bin = home.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let executable = |p: &std::path::Path, body: &str| {
@@ -1565,7 +1581,7 @@ exit 0
         let id = h["id"].as_str().unwrap();
         // Loop's own names for the harnesses it knows (the catalog's label is the skill's: "Codex CLI").
         let label = match id {
-            "claude" => "Claude Code", "codex" => "Codex", "cursor" => "Cursor", "copilot" => "GitHub Copilot CLI",
+            "claude" => "Claude Code", "codex" => "Codex", "cursor" => "Grok Build", "copilot" => "GitHub Copilot CLI",
             "opencode" => "opencode", "antigravity" => "Antigravity",
             _ => h["label"].as_str().unwrap(),
         };

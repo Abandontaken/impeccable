@@ -1455,7 +1455,6 @@ function escaped(url) {
   void endWalk({ event: 'stopped', by: 'guard', url: String(url).slice(0, 500) }, 'left-site');
 }
 
-// A build without walks has no debugger to hear (shared/build.js `walks`).
 chrome.debugger?.onEvent.addListener((source, method, params) => {
   if (!walk || source.tabId !== walk.tabId) return;
   // A frame's own target: answered as a frame's (`frameEvent`).
@@ -1830,8 +1829,11 @@ const FRAMES_MAX = 5;
 /** Fields checked for a secret one: past it, every field's value and the text inside it are left out. */
 const FIELDS_CHECKED = 200;
 const FIELD_ROLES = new Set(['textbox', 'searchbox', 'combobox', 'checkbox', 'radio', 'switch', 'slider', 'spinbutton', 'listbox']);
-/** The states a secret field keeps: Chrome's own booleans and tokens, none the page's text. */
-const SECRET_STATES = new Set(['focusable', 'focused', 'disabled', 'required', 'invalid', 'editable', 'readonly', 'hidden', 'multiline']);
+/**
+ * The states a secret field keeps: Chrome's own booleans and tokens, none the page's text. A field counted as one
+ * unread (past the fields checked, or not described) still says whether it is checked, pressed, open or chosen.
+ */
+const SECRET_STATES = new Set(['focusable', 'focused', 'disabled', 'required', 'invalid', 'editable', 'readonly', 'hidden', 'multiline', 'checked', 'pressed', 'expanded', 'selected']);
 const isFrameNode = (n) => (n.role?.value === 'Iframe' || n.role?.value === 'IframePresentational') && Number.isInteger(n.backendDOMNodeId);
 
 /** A field that may hold a password, payment card or one-time code, by its element's own attributes: the broad rule the picture cover keeps (`coverSecrets`). */
