@@ -172,6 +172,7 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
                 if !impeccable_account::sign_in_offered(io) {
                     let code = impeccable_skills::run(&install, io);
                     if code == 0 {
+                        crate::codex_trust::trust_user_skill_hooks(&[], io);
                         register_browser_host(&[], io);
                     }
                     return code;
@@ -180,6 +181,7 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
                 let code = on_stderr(io, |io| {
                     let code = impeccable_skills::run(&install, io);
                     if code == 0 {
+                        crate::codex_trust::trust_user_skill_hooks(&[], io);
                         register_browser_host(&[], io);
                     }
                     code
@@ -209,8 +211,9 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
         "setup-report" => crate::setup_report::run(io),
         "logout" => {
             let code = impeccable_account::run_logout(rest, io);
-            // How we build needs a sign-in: Codex's session hook goes with it (REN-3028).
+            // How we build needs a sign-in: session hooks go with it (Claude keeps its hook while Loop is connected).
             if code == 0 && rest.is_empty() {
+                crate::claude_session::remove_unused(io);
                 crate::codex_session::remove(io);
             }
             code
@@ -252,6 +255,7 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
                 register_browser_host(&rest[1..], io);
             }
             if code == 0 && matches!(rest.first().map(String::as_str), Some("install" | "update")) {
+                crate::codex_trust::trust_user_skill_hooks(&rest[1..], io);
                 crate::install_sign_in::telemetry_notice(&rest[1..], io);
             }
             code
@@ -277,6 +281,7 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
             let code = impeccable_skills::run(args, io);
             // Install ends with the usage-data question at most: no account, no plan (REN-3177).
             if code == 0 {
+                crate::codex_trust::trust_user_skill_hooks(rest, io);
                 register_browser_host(rest, io);
                 crate::install_sign_in::after_install(rest, io);
             }
@@ -285,6 +290,7 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
         "update" => {
             let code = impeccable_skills::run(args, io);
             if code == 0 {
+                crate::codex_trust::trust_user_skill_hooks(rest, io);
                 crate::install_sign_in::telemetry_notice(rest, io);
             }
             code
